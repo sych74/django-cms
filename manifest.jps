@@ -23,17 +23,29 @@ nodes:
 
 onInstall:
    - cmd[cp]: |-
+      set -e
       cd ${globals.webroot} && rm -rf ROOT
       python3 -m venv ${globals.webroot}
       source bin/activate
       pip install --upgrade pip
-      pip install django-cms
+      # Django 6.1+ needs SQLite >= 3.37, the stack has 3.34.1: keep Django 5.2 LTS,
+      # also for the packages that the djangocms command installs from the project template
+      printf 'Django>=5.2,<6.0\n' > ${globals.webroot}/pip-constraints.txt
+      export PIP_CONSTRAINT=${globals.webroot}/pip-constraints.txt
+      pip install "django-cms>=5.1,<5.2"
       djangocms --noinput --username admin --email ${user.email} ROOT .
+      python manage.py migrate --check
       echo "STATIC_ROOT = BASE_DIR / 'static'" >> ROOT/settings.py
       python manage.py collectstatic --noinput
       cp -r ${globals.webroot}/static/* ${globals.webroot}/ROOT/static/
       sed -i "s|ALLOWED_HOSTS = \[.*|ALLOWED_HOSTS = \['*'\]|g" ROOT/settings.py
+      sed -i "s|^DEBUG = .*|DEBUG = False|" ROOT/settings.py
+      grep -q "^DEBUG = False" ROOT/settings.py
+      # With DEBUG off Django does not serve uploads: keep them in the webroot and let Apache serve them
+      mkdir -p ${globals.webroot}/ROOT/media
+      echo "MEDIA_ROOT = str(BASE_DIR / 'ROOT' / 'media')" >> ROOT/settings.py
       echo "WSGIApplicationGroup %{GLOBAL}" >> /etc/httpd/conf.d/wsgi.conf
+      echo "Alias /media ${globals.webroot}ROOT/media" >> /etc/httpd/conf.d/wsgi.conf
       echo "python manage.py shell << EOF 
       from django.contrib.auth.models import User
       l = User.objects.all() 
@@ -42,6 +54,7 @@ onInstall:
       u.save()
       EOF" > ${globals.RESET_PASS_SCRIPT}
       chmod +x ${globals.RESET_PASS_SCRIPT} && ${globals.RESET_PASS_SCRIPT}
+      python manage.py shell -c "from django.contrib.auth.models import User; assert User.objects.get(username='admin').check_password('${globals.password}'), 'admin password was not set'"
       python_version=$(python -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
       sed -ri "s|import os|import os\nimport sys\nsys.path.append('${globals.webroot}/lib/python${python_version}/site-packages')|g" ${globals.webroot}/ROOT/wsgi.py
       echo "CSRF_TRUSTED_ORIGINS = ['https://${env.domain}', 'http://${env.domain}']" >> ROOT/settings.py
